@@ -2,11 +2,16 @@ package xds
 
 import (
 	"context"
+	"fmt"
+	"strconv"
+	"time"
 
+	bootstrapv3 "github.com/envoyproxy/go-control-plane/envoy/config/bootstrap/v3"
 	"github.com/envoyproxy/go-control-plane/pkg/cache/v3"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	apitypes "k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -47,30 +52,81 @@ func (r *ConfigMapReconciler) SetupWithManager(mgr ctrl.Manager) error {
 
 func (r *ConfigMapReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := log.FromContext(ctx)
-	log.Info("Reconciling ConfigMap", "req", req)
-	cm := &corev1.ConfigMap{}
-	err := r.Client.Get(ctx, req.NamespacedName, cm)
-	if err != nil {
+	log.Info("harsh : Reconciling all available ConfigMap(s) here", "context obtained", ctx, "request obtained", req)
+
+	// List all ConfigMaps in the same namespace that have the LabelXDSKind label
+	var cmList corev1.ConfigMapList
+	if err := r.Client.List(ctx, &cmList, client.InNamespace(req.Namespace)); err != nil {
 		return ctrl.Result{}, err
 	}
 
-	cfg, err := r.ConfigClient.Get(ctx, req.NamespacedName)
-	if err != nil {
-		return ctrl.Result{}, err
+	log.Info("harsh : cmlist received", "cmList.Items", cmList.Items)
+
+	// Aggregate bootstrap configurations across all labeled ConfigMaps
+	aggregated := &bootstrapv3.Bootstrap{StaticResources: &bootstrapv3.Bootstrap_StaticResources{}}
+	labeledCount := 0
+	for index, item := range cmList.Items {
+		log.Info("harsh : cmlist received for index", "Index", index, "item", item)
+		if _, ok := item.Labels[LabelXDSKind]; !ok {
+			continue
+		}
+		labeledCount++
+		cfg, err := r.ConfigClient.Get(ctx, apitypes.NamespacedName{Namespace: item.Namespace, Name: item.Name})
+
+		log.Info("harsh : cfg config client", "cfg", cfg)
+
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		mergeBootstrap(aggregated, cfg)
 	}
 
-	snapshot, err := cache.NewSnapshot(cm.ResourceVersion, ToMap(cfg))
+	if labeledCount == 0 {
+		log.Info("No labeled ConfigMaps found; nothing to reconcile", "namespace", req.Namespace)
+		return ctrl.Result{}, nil
+	}
+
+	// Ensure we have a node id to target the snapshot
+	if aggregated.Node == nil || aggregated.Node.Id == "" {
+		return ctrl.Result{}, fmt.Errorf("no node.id found in aggregated configs in namespace %s", req.Namespace)
+	}
+
+	// Use a synthetic version derived from current time to represent the aggregating state
+	version := strconv.FormatInt(time.Now().UnixNano(), 10)
+
+	log.Info("harsh : version obtained for snapshot", "version", version)
+
+	snapshot, err := cache.NewSnapshot(version, ToMap(aggregated))
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	log.Info("harsh : Snapshot received", "snapshot", snapshot)
+
 	if err := snapshot.Consistent(); err != nil {
 		return ctrl.Result{}, err
 	}
-	log.Info("Setting snapshot", "cfg", cfg)
-	err = r.SnapshotCache.SetSnapshot(ctx, cfg.Node.Id, snapshot)
-	if err != nil {
+	log.Info("Setting aggregated snapshot", "nodeID", aggregated.Node.Id, "configMaps", labeledCount)
+	if err := r.SnapshotCache.SetSnapshot(ctx, aggregated.Node.Id, snapshot); err != nil {
 		return ctrl.Result{}, err
 	}
-
+	log.Info("harsh : done reconciling with snapshotting here", )
 	return ctrl.Result{}, nil
+}
+
+func mergeBootstrap(dst, src *bootstrapv3.Bootstrap) {
+	if src == nil {
+		return
+	}
+	if dst.StaticResources == nil {
+		dst.StaticResources = &bootstrapv3.Bootstrap_StaticResources{}
+	}
+	// Use the first non-nil Node as the target. If others differ, we still aggregate resources but keep the first Node.
+	if dst.Node == nil && src.Node != nil {
+		dst.Node = src.Node
+	}
+	if src.StaticResources != nil {
+		dst.StaticResources.Clusters = append(dst.StaticResources.Clusters, src.StaticResources.Clusters...)
+		dst.StaticResources.Listeners = append(dst.StaticResources.Listeners, src.StaticResources.Listeners...)
+		dst.StaticResources.Secrets = append(dst.StaticResources.Secrets, src.StaticResources.Secrets...)
+	}
 }
