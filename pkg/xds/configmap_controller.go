@@ -52,7 +52,7 @@ func (r *ConfigMapReconciler) SetupWithManager(mgr ctrl.Manager) error {
 
 func (r *ConfigMapReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := log.FromContext(ctx)
-	log.Info("harsh : Reconciling all available ConfigMap(s) here", "context obtained", ctx, "request obtained", req)
+	log.Info("Reconciling all available ConfigMap(s) here", "context obtained", ctx, "request obtained", req)
 
 	// List all ConfigMaps in the same namespace that have the LabelXDSKind label
 	var cmList corev1.ConfigMapList
@@ -60,20 +60,20 @@ func (r *ConfigMapReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		return ctrl.Result{}, err
 	}
 
-	log.Info("harsh : cmlist received", "cmList.Items", cmList.Items)
+	log.Info("Nos of configMaps available", "cmList.Items count", len(cmList.Items))
 
 	// Aggregate bootstrap configurations across all labeled ConfigMaps
 	aggregated := &bootstrapv3.Bootstrap{StaticResources: &bootstrapv3.Bootstrap_StaticResources{}}
 	labeledCount := 0
 	for index, item := range cmList.Items {
-		log.Info("harsh : cmlist received for index", "Index", index, "item", item)
-		if _, ok := item.Labels[LabelXDSKind]; !ok {
+		log.Info("Configmap item received for index", "Index", index, "item", item)
+		if _, ok := item.Labels[LabelXDSKind]; !ok && item.Name != "ngpc-frontproxy-xds" { // Just to ensure that old configmap is not aggregated while iterating over new configmaps list
 			continue
 		}
 		labeledCount++
 		cfg, err := r.ConfigClient.Get(ctx, apitypes.NamespacedName{Namespace: item.Namespace, Name: item.Name})
 
-		log.Info("harsh : cfg config client", "cfg", cfg)
+		log.Info("configmap client", "cfg", cfg)
 
 		if err != nil {
 			return ctrl.Result{}, err
@@ -83,7 +83,8 @@ func (r *ConfigMapReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 
 	if labeledCount == 0 {
 		log.Info("No labeled ConfigMaps found; nothing to reconcile", "namespace", req.Namespace)
-		return ctrl.Result{}, nil
+		// Requeue for 10 seconds to wait for the target ConfigMaps to be created.
+        return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 	}
 
 	// Ensure we have a node id to target the snapshot
@@ -94,13 +95,13 @@ func (r *ConfigMapReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	// Use a synthetic version derived from current time to represent the aggregating state
 	version := strconv.FormatInt(time.Now().UnixNano(), 10)
 
-	log.Info("harsh : version obtained for snapshot", "version", version)
+	log.Info("Version obtained for snapshot", "version", version)
 
 	snapshot, err := cache.NewSnapshot(version, ToMap(aggregated))
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	log.Info("harsh : Snapshot received", "snapshot", snapshot)
+	log.Info("Snapshot received", "snapshot", snapshot)
 
 	if err := snapshot.Consistent(); err != nil {
 		return ctrl.Result{}, err
@@ -109,7 +110,7 @@ func (r *ConfigMapReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	if err := r.SnapshotCache.SetSnapshot(ctx, aggregated.Node.Id, snapshot); err != nil {
 		return ctrl.Result{}, err
 	}
-	log.Info("harsh : done reconciling with snapshotting here", )
+	log.Info("Configmap controller reconciled successfully with new snapshot")
 	return ctrl.Result{}, nil
 }
 
