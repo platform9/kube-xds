@@ -56,7 +56,14 @@ func (r *ConfigMapReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 
 	// List all ConfigMaps in the same namespace that have the LabelXDSKind label
 	var cmList corev1.ConfigMapList
-	if err := r.Client.List(ctx, &cmList, client.InNamespace(req.Namespace)); err != nil {
+	if err := r.Client.List(
+		ctx, 
+		&cmList, 
+		client.InNamespace(req.Namespace), 
+		client.MatchingLabels(map[string]string{
+			LabelXDSKind: "",
+		}),
+	); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -66,10 +73,10 @@ func (r *ConfigMapReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	aggregated := &bootstrapv3.Bootstrap{StaticResources: &bootstrapv3.Bootstrap_StaticResources{}}
 	labeledCount := 0
 	for index, item := range cmList.Items {
-		log.Info("Configmap item received for index", "Index", index, "item", item)
-		if _, ok := item.Labels[LabelXDSKind]; !ok && item.Name != "ngpc-frontproxy-xds" { // Just to ensure that old configmap is not aggregated while iterating over new configmaps list
-			continue
+		if item.Name == "ngpc-frontproxy-xds" {
+			continue // Just to ensure that old configmap is not aggregated while iterating over new configmaps list
 		}
+		log.Info("Configmap item received for index", "Index", index, "item", item)
 		labeledCount++
 		cfg, err := r.ConfigClient.Get(ctx, apitypes.NamespacedName{Namespace: item.Namespace, Name: item.Name})
 
